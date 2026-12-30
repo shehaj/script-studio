@@ -1,0 +1,16 @@
+{
+  "name": "monaco-for-streamlit",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "monaco-editor": "0.58.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "overrides": {
+    "dompurify": "3.5.2"
+  }
+}

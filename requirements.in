@@ -1,0 +1,8 @@
+# The packages this app uses directly. requirements.txt is generated from this file:
+#   uv pip compile requirements.in --universal --python-version 3.12 -o requirements.txt
+altair
+numpy
+pandas
+pyarrow
+RestrictedPython
+streamlit

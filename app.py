@@ -1,28 +1,25 @@
 """KPI Studio: admins write, version and record KPI formulas in Python, without a redeploy.
 
-DEMO ONLY. The checks below stop mistakes and simple abuse. They are not a real
-sandbox, so do not connect this to sensitive data (see the "Phase 2" tab).
+DEMO ONLY, with made-up data. Formulas run through sandbox.py. See the "Phase 2" tab for what
+is still needed before connecting real data.
 """
 
-import ast
 import difflib
 import json
-import os
 import sqlite3
-import sys
 import threading
-import traceback
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
-from streamlit_ace import st_ace
+
+from monaco_editor import monaco_editor
+from sandbox import (PREVIEW_ROWS, ScriptError, TableResult, check_script, run_formula,
+                     run_jobs)
 
 DATA_TABLES = ("sales", "customers")
-SCRIPT_FILE = "<script>"
 NEW = "➕ New formula"
 CHART_COLOR = "#257de0"  # readable on light and dark backgrounds
 
@@ -138,6 +135,7 @@ def get_db():
 
     # Sample history: each week's value is really computed, with the formula version in use
     # that week and only the orders that existed by then.
+    jobs, rows = [], []
     for name, unit, tables, versions in SAMPLE_FORMULAS:
         kind = "number" if unit else "table"
         for i, (weeks, author, note, code) in enumerate(versions, start=1):
@@ -151,9 +149,14 @@ def get_db():
             version, code = [(i, v[3]) for i, v in enumerate(versions, start=1) if v[0] >= week][-1]
             known = data["sales"][data["sales"]["order_date"] <= day.strftime("%Y-%m-%d")]
             so_far = {t: known if t == "sales" else data[t] for t in tables}
-            conn.execute(
-                "INSERT INTO kpi_values (name, version, value, recorded_by, recorded_at) VALUES (?,?,?,?,?)",
-                (name, version, run_script(code, so_far), "sample data", stamp(day)))
+            jobs.append((code, so_far))
+            rows.append((name, version, stamp(day)))
+    for (name, version, day), value in zip(rows, run_jobs(jobs, time_limit=60)):
+        if isinstance(value, ScriptError):
+            raise value
+        conn.execute(
+            "INSERT INTO kpi_values (name, version, value, recorded_by, recorded_at) VALUES (?,?,?,?,?)",
+            (name, version, value, "sample data", day))
     conn.commit()
     return conn, threading.Lock()
 
@@ -209,180 +212,6 @@ def get_values(name):
                  (name,))
 
 
-# ----------------------------------------------------------- script safety ---
-
-class ScriptError(Exception):
-    """A problem with the script, worded for the admin."""
-
-
-SAFE_BUILTINS = {
-    f.__name__: f
-    for f in (abs, all, any, bool, dict, enumerate, filter, float, int, isinstance, len, list,
-              map, max, min, range, reversed, round, set, sorted, str, sum, tuple, zip,
-              Exception, IndexError, KeyError, TypeError, ValueError, ZeroDivisionError)
-}
-
-BLOCKED_NAMES = {
-    "breakpoint", "compile", "delattr", "dir", "eval", "exec", "getattr", "globals", "input",
-    "locals", "memoryview", "object", "open", "print", "setattr", "super", "type", "vars",
-}
-
-# pandas methods starting with "to_" mostly write files, so only these are allowed.
-ALLOWED_TO = {
-    "to_datetime", "to_dict", "to_frame", "to_list", "to_numeric", "to_numpy", "to_period",
-    "to_pydatetime", "to_timedelta", "to_timestamp",
-}
-
-BLOCKED_ATTRS = {
-    "eval", "query", "style", "plot", "hist", "boxplot",         # run code or draw
-    "format", "format_map",                                      # can reach dunders via strings
-    "ctypes", "dump", "dumps", "tofile",                         # numpy memory and files
-    "gi_frame", "gi_code", "cr_frame", "cr_code", "ag_frame", "ag_code",
-    "tb_frame", "tb_next", "f_back", "f_builtins", "f_code", "f_globals", "f_locals",
-}
-
-ASSIGNABLE_ATTRS = {"columns", "index", "name", "names"}
-
-
-def safe_modules():
-    """Small pd and np stand-ins. The real modules expose file, network and OS access."""
-    # Wrapped so scripts can't reach (and modify) the real classes.
-    safe_pd = SimpleNamespace(
-        DataFrame=lambda *a, **k: pd.DataFrame(*a, **k),
-        Series=lambda *a, **k: pd.Series(*a, **k),
-        NA=pd.NA,
-        NaT=pd.NaT,
-        **{n: getattr(pd, n) for n in (
-            "concat", "crosstab", "cut", "date_range", "get_dummies", "isna", "melt", "merge",
-            "notna", "pivot_table", "qcut", "to_datetime", "to_numeric", "to_timedelta",
-            "Timedelta", "Timestamp")},
-    )
-    safe_np = SimpleNamespace(**{n: getattr(np, n) for n in (
-        "abs", "arange", "array", "ceil", "clip", "exp", "floor", "inf", "isnan", "log", "log10",
-        "log1p", "maximum", "mean", "median", "minimum", "nan", "percentile", "round", "select",
-        "sqrt", "std", "sum", "where", "zeros", "ones")})
-    return safe_pd, safe_np
-
-
-def check_script(code):
-    """Reject disallowed code before anything runs.
-
-    Returns the compiled script and whether it asks for all tables (`transform(tables)`).
-    """
-    try:
-        tree = ast.parse(code, filename=SCRIPT_FILE)
-    except SyntaxError as e:
-        where = f" on line {e.lineno}" if e.lineno else ""
-        raise ScriptError(f"Syntax error{where}: {e.msg}") from None
-    except (ValueError, RecursionError, MemoryError):
-        raise ScriptError("The script could not be parsed.") from None
-
-    def reject(node, message):
-        raise ScriptError(f"Line {node.lineno}: {message}")
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            reject(node, "imports are not allowed. pd and np are already available.")
-        if isinstance(node, (ast.ClassDef, ast.Match, ast.AsyncFunctionDef)):
-            reject(node, "classes, match statements and async functions are not allowed.")
-        if isinstance(node, ast.Name):
-            if node.id.startswith("__") or node.id in BLOCKED_NAMES:
-                reject(node, f"`{node.id}` is not allowed.")
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value:
-            # df.apply("name") calls methods by name, so text can reach dunders too.
-            reject(node, "text containing a double underscore is not allowed.")
-        if isinstance(node, ast.Attribute):
-            attr = node.attr
-            if attr.startswith("_"):
-                reject(node, f"private attribute `.{attr}` is not allowed.")
-            if (attr in BLOCKED_ATTRS or attr.startswith("read_")
-                    or (attr.startswith("to_") and attr not in ALLOWED_TO)):
-                reject(node, f'`.{attr}` is not allowed. If it is a column, use df["{attr}"].')
-            if not isinstance(node.ctx, ast.Load) and attr not in ASSIGNABLE_ATTRS:
-                reject(node, f'can\'t assign to `.{attr}`. For a column, use df["{attr}"] = ...')
-
-    func = next((n for n in reversed(tree.body)
-                 if isinstance(n, ast.FunctionDef) and n.name == "transform"), None)
-    if func is None:
-        raise ScriptError("The script must define a function called `transform(df)` or `transform(tables)`.")
-    a = func.args
-    required = len(a.posonlyargs) + len(a.args) - len(a.defaults)
-    if required != 1 or any(d is None for d in a.kw_defaults):
-        raise ScriptError("`transform` must take exactly one argument: `df` or `tables`.")
-    wants_tables = (a.posonlyargs + a.args)[0].arg == "tables"
-
-    try:
-        return compile(tree, SCRIPT_FILE, "exec"), wants_tables
-    except (SyntaxError, ValueError, RecursionError) as e:
-        raise ScriptError(f"The script could not be compiled: {e}") from None
-
-
-@st.cache_resource
-def install_guard():
-    """Second layer: while a script runs, block file writes, network and processes.
-
-    It catches indirect routes the code check can't see, such as df.apply("to_" + "csv").
-    """
-    state = threading.local()
-    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-    blocked = ("socket.", "subprocess.", "shutil.", "sqlite3.", "os.system", "os.exec", "os.fork",
-               "os.posix_spawn", "os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.putenv",
-               "os.chmod", "os.link", "os.symlink", "os.truncate")
-
-    def hook(event, args):
-        if not getattr(state, "active", False):
-            return
-        if event.startswith(blocked) or (event == "open" and (args[2] or 0) & write_flags):
-            raise PermissionError("scripts can't write files, use the network or start programs")
-
-    sys.addaudithook(hook)
-    return state
-
-
-def explain(error):
-    """Turn a script's exception into one readable line, with its line number."""
-    lines = [f.lineno for f in traceback.extract_tb(error.__traceback__) if f.filename == SCRIPT_FILE]
-    where = f" (line {lines[-1]})" if lines else ""
-    if isinstance(error, KeyError):
-        return f"Column or key not found: {error}{where}"
-    if isinstance(error, AttributeError) and isinstance(error.obj, SimpleNamespace):
-        return f"`{error.name}` is not in the allowed part of pandas/numpy{where}"
-    return f"{type(error).__name__}: {error}{where}"
-
-
-def run_script(code, data):
-    """Run a script on copies of the given {table name: DataFrame}. Returns a float or a DataFrame."""
-    compiled, wants_tables = check_script(code)
-    if not wants_tables and len(data) != 1:
-        raise ScriptError("You picked several tables, so the function must be `transform(tables)`. "
-                          'Then use tables["sales"], tables["customers"] and so on.')
-    copies = {name: df.copy(deep=True) for name, df in data.items()}
-    argument = copies if wants_tables else next(iter(copies.values()))
-
-    safe_pd, safe_np = safe_modules()
-    env = {"__builtins__": dict(SAFE_BUILTINS), "pd": safe_pd, "np": safe_np}
-    guard = install_guard()
-    guard.active = True
-    try:
-        exec(compiled, env)
-        result = env["transform"](argument)
-    except Exception as e:
-        raise ScriptError(explain(e)) from None
-    finally:
-        guard.active = False
-
-    if isinstance(result, pd.DataFrame):
-        return result
-    if isinstance(result, (int, float, np.integer, np.floating)) and not isinstance(result, bool):
-        if not np.isfinite(result):
-            raise ScriptError("The result is not a usable number (empty or infinite). "
-                              "Check for a division by zero or a filter that matches nothing.")
-        return float(result)
-    hint = " Did you forget `return`?" if result is None else ""
-    raise ScriptError(f"`transform` must return a number or a DataFrame, "
-                      f"but it returned {type(result).__name__}.{hint}")
-
-
 # ---------------------------------------------------------------------- UI ---
 
 def fmt(value, unit=""):
@@ -401,14 +230,10 @@ def need_name(author):
     return bool(author)
 
 
-def show_table(df):
-    try:
-        st.dataframe(df.head(200), hide_index=True)
-    except Exception:  # e.g. duplicate column names or mixed types
-        st.warning("This result can't be shown as an interactive table, so here it is as text.")
-        st.text(df.head(200).to_string())
-    if len(df) > 200:
-        st.caption(f"Showing the first 200 of {len(df)} rows.")
+def show_table(table):
+    st.dataframe(table.preview, hide_index=True)
+    if table.rows > PREVIEW_ROWS:
+        st.caption(f"Showing the first {PREVIEW_ROWS} of {table.rows} rows.")
 
 
 def kpi_chart(values, unit):
@@ -449,7 +274,7 @@ def kpi_card(formula, author):
                     st.warning(f"The formula is now v{version}. Record a new value to use it.")
             if st.button("Record value now", key=f"record_{name}") and need_name(author):
                 try:
-                    value = run_script(formula["code"], load_tables(formula["tables"]))
+                    value = run_formula(formula["code"], load_tables(formula["tables"]))
                     if not isinstance(value, float):
                         raise ScriptError("The formula returned a table instead of a number.")
                 except ScriptError as e:
@@ -481,7 +306,7 @@ def kpi_tab(author):
             key = f"report_{formula['name']}"
             if st.button("Run", key=f"button_{key}"):
                 try:
-                    result = run_script(formula["code"], load_tables(formula["tables"]))
+                    result = run_formula(formula["code"], load_tables(formula["tables"]))
                 except ScriptError as e:
                     result = str(e)
                 st.session_state[key] = (formula["version"], result)
@@ -496,8 +321,8 @@ def show_test(outcome, current, unit):
         st.error(outcome["error"])
         return
     result = outcome["result"]
-    if isinstance(result, pd.DataFrame):
-        st.success(f"It worked: {len(result)} rows, {len(result.columns)} columns. Nothing was saved.")
+    if isinstance(result, TableResult):
+        st.success(f"It worked: {result.rows} rows, {result.columns} columns. Nothing was saved.")
         show_table(result)
         return
     st.success("It worked. Nothing was saved.")
@@ -505,7 +330,7 @@ def show_test(outcome, current, unit):
         st.metric("Result", fmt(result, unit))
         return
     try:
-        old = run_script(current["code"], load_tables(current["tables"]))
+        old = run_formula(current["code"], load_tables(current["tables"]))
     except ScriptError as e:
         st.metric("Result", fmt(result, unit))
         st.caption(f"The current formula fails, so there is nothing to compare with. {e}")
@@ -541,19 +366,30 @@ def edit_tab(author):
     if not tables:
         st.info("Pick at least one table.")
         return
-    for (name, df), column in zip(load_tables(tables).items(), st.columns(len(tables))):
+    data = load_tables(tables)
+    for (name, df), column in zip(data.items(), st.columns(len(tables))):
         with column:
             st.caption(f"**{name}**: " + ", ".join(f"`{c}`" for c in df.columns))
             st.dataframe(df.head(3), hide_index=True)
 
-    code = st_ace(value=current["code"] if current else STARTER, language="python",
-                  theme="tomorrow_night", height=260, tab_size=4, auto_update=True, key=f"editor_{draft}")
+    # The editor's latest code is already in session state, so problems show while typing.
+    editor_key = f"editor_{draft}"
+    start = current["code"] if current else STARTER
+    problem = None
+    try:
+        check_script(state.get(editor_key) or start)
+    except ScriptError as e:
+        problem = {"line": e.line, "message": str(e)}
+    code = monaco_editor(start, {n: list(df.columns) for n, df in data.items()},
+                         problem=problem, key=editor_key)
+    if problem:
+        st.caption(f"⚠️ {problem['message']}")
     unit = st.text_input("Unit (optional)", value=current["unit"] if current else "", max_chars=10,
                          placeholder="€, %, days", key=f"unit_{draft}").strip()
 
     if st.button("Test formula", type="primary"):
         try:
-            state["test"] = {"result": run_script(code, load_tables(tables))}
+            state["test"] = {"result": run_formula(code, load_tables(tables))}
         except ScriptError as e:
             state["test"] = {"error": str(e)}
         state["test"]["input"] = (code, tables)
@@ -581,11 +417,11 @@ def edit_tab(author):
         st.info("Nothing changed, so there is nothing to save.")
         return
     try:
-        result = run_script(code, load_tables(tables))
+        result = run_formula(code, load_tables(tables))
     except ScriptError as e:
         st.error(f"Not saved, because the formula doesn't work yet. {e}")
         return
-    kind = "table" if isinstance(result, pd.DataFrame) else "number"
+    kind = "table" if isinstance(result, TableResult) else "number"
     if current and kind != current["kind"]:
         st.error(f"Not saved. This formula used to return a {current['kind']} and now returns a {kind}. "
                  "Save it as a new formula instead.")
@@ -640,18 +476,16 @@ def history_tab(author):
 
 
 PHASE_2 = """
-**This demo is not a secure sandbox.** Formulas run inside the app's own process. The checks stop
-mistakes and simple abuse, but a determined person could get around them, and an endless loop
-will hang the app. Use it with sample data only. Before real data, add:
+**Already in place:** each formula runs in its own process with a time and memory limit, no
+passwords, and only the tables you picked. RestrictedPython limits what the code can do.
 
-- **A separate process or container per run**: no network, no credentials, read-only disk. The app
-  sends in the data and gets back only the result. This is the layer that really protects you.
-- **Time and memory limits**: enforced from outside, so a stuck formula is killed.
-- **RestrictedPython**: a maintained library that limits what Python code can do. Use it instead of
-  the hand-written checks here. It is one layer, not the whole defence.
+**Use sample data only for now.** Before real data, add:
+
+- **A container per run with no network**: today a hook inside Python blocks the network. A container
+  blocks it from outside, which is much harder to get around.
 - **Login with an admin role**: names are only typed in today, so they prove nothing.
-- **An audit log**: who wrote, changed and ran what, on which tables, and when. Append-only.
 - **PostgreSQL**: today everything resets when the app restarts.
+- **An audit log**: who wrote, changed and ran what, on which tables, and when. Append-only.
 - **A scheduler**: records KPI values every night, so nobody has to click.
 - **Connectors**: bring in data from the company's other software. These hold passwords, so they
   belong in Git and are written by developers, not in the formula editor.
