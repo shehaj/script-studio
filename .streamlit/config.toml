@@ -1,0 +1,6 @@
+[browser]
+gatherUsageStats = false
+
+[client]
+# Never show code or data from an unexpected error to users. The details go to the server log.
+showErrorDetails = "none"

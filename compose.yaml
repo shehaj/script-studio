@@ -1,0 +1,63 @@
+# Production setup. See README.md for the files that go in ./secrets.
+services:
+  app:
+    build: .
+    ports: ["127.0.0.1:8501:8501"]   # put the company's HTTPS proxy in front of this
+    environment:
+      ACCESS_FILE: /run/secrets/access
+      APP_DATABASE_URL_FILE: /run/secrets/app_database_url
+      DATA_DATABASE_URL_FILE: /run/secrets/data_database_url
+      RUNNER_URL: http://runner:8600
+      RUNNER_TOKEN_FILE: /run/secrets/runner_token
+      HOME: /tmp
+    secrets:
+      - access
+      - app_database_url
+      - data_database_url
+      - runner_token
+      - source: login
+        target: /app/.streamlit/secrets.toml
+    networks: [outside, formulas]
+    depends_on: [runner]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  runner:
+    build: {context: ., dockerfile: Dockerfile.runner}
+    environment:
+      RUNNER_TOKEN_FILE: /run/secrets/runner_token
+    secrets: [runner_token]
+    networks: [formulas]             # only this one, so no internet and no database
+    read_only: true
+    tmpfs: ["/tmp:size=16m,noexec"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 3g
+    cpus: 2
+    restart: unless-stopped
+
+  migrate:                           # run by hand: docker compose run --rm migrate
+    build: .
+    profiles: [tools]
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      MIGRATION_DATABASE_URL_FILE: /run/secrets/migration_database_url
+      PYTHONPATH: /app
+    secrets: [migration_database_url]
+    networks: [outside]
+
+networks:
+  outside: {}
+  formulas: {internal: true}         # Docker gives this network no way out
+
+secrets:
+  access: {file: ./secrets/access.toml}
+  login: {file: ./secrets/login.toml}
+  app_database_url: {file: ./secrets/app_database_url.txt}
+  data_database_url: {file: ./secrets/data_database_url.txt}
+  migration_database_url: {file: ./secrets/migration_database_url.txt}
+  runner_token: {file: ./secrets/runner_token.txt}

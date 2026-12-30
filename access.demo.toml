@@ -1,0 +1,38 @@
+# Access rules for the demo. In production, copy this to access.toml (not in Git) and set ACCESS_FILE.
+#
+# Roles:  viewer    sees KPIs and history
+#         editor    can also write formulas and record values
+#         approver  can also approve other people's formulas and see the audit log
+#
+# Only the columns listed here are ever read. The demo's customers table also has email and phone,
+# and its salaries table has employee names. The app never loads them.
+
+[tables.sales]
+columns = ["order_id", "customer_id", "region", "product", "quantity", "unit_price", "status", "order_date"]
+date_column = "order_date"
+
+[tables.customers]
+columns = ["customer_id", "name", "region", "segment"]
+
+[tables.salaries]
+columns = ["employee_id", "department", "monthly_salary"]
+
+[users."ana@example.com"]
+name = "Ana"
+role = "editor"
+tables = ["sales", "customers"]
+
+[users."elena@example.com"]
+name = "Elena"
+role = "editor"
+tables = ["sales", "customers", "salaries"]
+
+[users."marco@example.com"]
+name = "Marco"
+role = "approver"
+tables = ["sales", "customers", "salaries"]
+
+[users."luca@example.com"]
+name = "Luca"
+role = "viewer"
+tables = ["sales", "customers"]

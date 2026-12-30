@@ -1,32 +1,33 @@
 """Checks formulas and runs each one in its own short-lived, limited process.
 
 Layers, from outside in:
-1. A new process per run, with an empty environment (no secrets), limits on time, memory and
-   files, and only the chosen tables. It returns plain data, never Python objects.
-2. An audit hook in that process that blocks other files, the network and new programs.
-3. RestrictedPython, plus our own rules for pandas.
+1. In production, a separate runner container with no internet, no passwords and no database
+   (see runner_service.py and compose.yaml).
+2. A new process per run, with an empty environment, limits on time, memory and files, and only
+   the chosen tables. Data goes in and out as plain bytes, never as Python objects.
+3. pandas export methods are removed in that process, and an audit hook blocks other files, the
+   network, new programs and imports.
+4. RestrictedPython, plus our own rules for pandas.
 
-This is strong protection against mistakes and casual abuse. For sensitive data, also put step 1
-in a container with no network, because an audit hook is not a security boundary by itself.
-
-app.py imports run_formula and check_script. The process itself runs this same file.
+This file has no imports from the rest of the app, because the process runs it directly.
 """
 
 import ast
 import json
 import os
-import pickle
 import re
 import subprocess
 import sys
 import tempfile
 import threading
 import traceback
+import urllib.request
 from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute  # noqa: F401  (loaded now, because imports are blocked later)
 from RestrictedPython import compile_restricted_exec
 from RestrictedPython.Guards import guarded_iter_unpack_sequence, guarded_unpack_sequence
 
@@ -201,8 +202,38 @@ def guarded_inplace(op, a, b):
     return INPLACE[op](a, b)
 
 
+# pandas methods that write files, open network connections or run text as code. Rules on the
+# formula's text can't catch every way to call them, such as df.apply("to_" + "csv").
+REMOVED_METHODS = (
+    "to_clipboard", "to_csv", "to_excel", "to_feather", "to_gbq", "to_hdf", "to_html", "to_iceberg",
+    "to_json", "to_latex", "to_markdown", "to_orc", "to_parquet", "to_pickle", "to_sql", "to_stata",
+    "to_xarray", "to_xml", "eval", "query", "plot", "hist", "boxplot", "style",
+)
+
+# Everything a formula may still need to import while it runs. Database drivers and pyarrow's
+# file systems are left out on purpose: they are written in C and skip Python's own checks.
+IMPORTABLE = {"pandas", "numpy", "dateutil", "tzdata"} | (set(sys.stdlib_module_names) - {
+    "ctypes", "_ctypes", "socket", "_socket", "ssl", "_ssl", "sqlite3", "_sqlite3", "subprocess",
+    "_posixsubprocess", "multiprocessing", "_multiprocessing", "asyncio", "http", "urllib", "ftplib",
+    "smtplib", "pickle", "marshal", "shelve", "importlib", "runpy", "code", "pty"})
+
+
+def remove_pandas_exports():
+    """Safe to do here, because this process only lives for one request."""
+    def removed(*args, **kwargs):
+        raise PermissionError("exporting data and running text as code are not allowed")
+
+    for cls in (pd.DataFrame, pd.Series, pd.Index, pd.MultiIndex):
+        for name in REMOVED_METHODS:
+            if hasattr(cls, name):
+                setattr(cls, name, removed)
+
+
 def lock_down():
     """Limit this process for good. Called after the data is read and before any formula runs."""
+    # Load the parts of pyarrow that pandas normally imports on first use.
+    pa.Table.from_pandas(pd.DataFrame({"a": ["x"], "b": [pd.Timestamp("2026-01-01")]})).to_pandas()
+    remove_pandas_exports()
     try:
         import resource
     except ImportError:  # Windows, for local development only
@@ -230,9 +261,12 @@ def lock_down():
             if (not (flags or 0) & write_flags and isinstance(path, (str, bytes))
                     and realpath(os.fsdecode(path)).startswith(libraries)):
                 return
+        elif event == "import":
+            if args[0].partition(".")[0] in IMPORTABLE:
+                return
         elif not event.startswith(blocked):
             return
-        raise PermissionError("formulas can't open files, use the network or start programs")
+        raise PermissionError("formulas can't open files, use the network or load other packages")
 
     sys.addaudithook(hook)
 
@@ -249,6 +283,16 @@ def explain(error):
     return ScriptError(f"{type(error).__name__}: {error}{where}", line)
 
 
+def import_for_numpy(name, *args, **kwargs):
+    """numpy looks this up when it loads a part of itself on first use, as in array.sum().
+
+    Formulas can't call it: they can't contain import or any name with a double underscore.
+    """
+    if name.partition(".")[0] != "numpy":
+        raise ImportError("imports are not allowed")
+    return __import__(name, *args, **kwargs)
+
+
 def execute(code, data):
     """Run one formula and return a finite float or a DataFrame."""
     compiled, wants_tables = check_script(code)
@@ -260,7 +304,7 @@ def execute(code, data):
 
     safe_pd, safe_np = safe_modules()
     env = {
-        "__builtins__": {**SAFE_BUILTINS, "_getattr_": guarded_getattr, "_write_": GuardedWrite,
+        "__builtins__": {**SAFE_BUILTINS, "__import__": import_for_numpy, "_getattr_": guarded_getattr, "_write_": GuardedWrite,
                          "_getitem_": lambda obj, key: obj[key], "_getiter_": iter,
                          "_inplacevar_": guarded_inplace,
                          "_unpack_sequence_": guarded_unpack_sequence,
@@ -313,8 +357,8 @@ def to_arrow(df):
 
 
 def child_main():
-    """Read (code, tables) jobs, run them, and write one JSON line of results plus Arrow tables."""
-    jobs = pickle.load(sys.stdin.buffer)  # written by the app itself, so safe to unpickle
+    """Read jobs, run them, and write one JSON line of results plus Arrow tables."""
+    jobs = decode_jobs(sys.stdin.buffer.read())
     output = sys.stdout.buffer
     lock_down()
     results, blobs = [], []
@@ -344,11 +388,42 @@ class TableResult:
         self.rows, self.columns, self.preview = rows, columns, preview
 
 
-def run_jobs(jobs, time_limit=TIME_LIMIT):
-    """Run [(code, {table name: DataFrame})] in one new process.
+def encode_jobs(jobs):
+    """[(code, {table name: DataFrame})] as one JSON line plus Arrow tables."""
+    header, blobs = [], []
+    for code, data in jobs:
+        tables = []
+        for name, df in data.items():
+            table = pa.Table.from_pandas(df, preserve_index=False)
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_stream(sink, table.schema) as writer:
+                writer.write_table(table)
+            blobs.append(sink.getvalue().to_pybytes())
+            tables.append({"name": name, "bytes": len(blobs[-1])})
+        header.append({"code": code, "tables": tables})
+    return json.dumps(header).encode() + b"\n" + b"".join(blobs)
 
-    Returns a list with a float, TableResult or ScriptError per job.
-    """
+
+def decode_jobs(payload):
+    start = payload.index(b"\n") + 1
+    jobs = []
+    for job in json.loads(payload[:start]):
+        data = {}
+        for table in job["tables"]:
+            blob = payload[start:start + table["bytes"]]
+            start += table["bytes"]
+            data[table["name"]] = pa.ipc.open_stream(blob).read_all().to_pandas()
+        jobs.append((job["code"], data))
+    return jobs
+
+
+def failure(message):
+    """The same error for every job, in the format decode_results reads."""
+    return json.dumps({"failed": message}).encode() + b"\n"
+
+
+def run_process(payload, time_limit):
+    """Run encoded jobs in one new process and return its encoded results."""
     env = {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1",
            "ARROW_DEFAULT_MEMORY_POOL": "system"}  # the default pool reserves 1 GB upfront
     if sys.platform == "win32":
@@ -356,19 +431,41 @@ def run_jobs(jobs, time_limit=TIME_LIMIT):
     with _slots, tempfile.TemporaryDirectory() as empty_folder:
         try:
             done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)],
-                                  input=pickle.dumps(jobs), capture_output=True, env=env,
+                                  input=payload, capture_output=True, env=env,
                                   cwd=empty_folder, timeout=time_limit)
         except subprocess.TimeoutExpired:
-            return [ScriptError(f"Stopped after {time_limit} seconds. Check for an endless loop.")] * len(jobs)
-    header, _, rest = done.stdout.partition(b"\n")
-    if done.returncode != 0 or not header or len(done.stdout) > MAX_OUTPUT:
-        print("Formula process failed:", done.returncode, done.stderr[-2000:].decode(errors="replace"),
-              file=sys.stderr)
-        return [ScriptError("The formula was stopped. It probably used too much memory "
-                            "or returned too much data.")] * len(jobs)
+            return failure(f"Stopped after {time_limit} seconds. Check for an endless loop.")
+    if done.returncode != 0 or b"\n" not in done.stdout or len(done.stdout) > MAX_OUTPUT:
+        # Only the exit code: the process's own error text could contain data.
+        print("Formula process failed with exit code", done.returncode, file=sys.stderr)
+        return failure("The formula was stopped. It probably used too much memory "
+                       "or returned too much data.")
+    return done.stdout
 
+
+def run_remote(payload, time_limit, runner):
+    """Send encoded jobs to the runner container."""
+    url, token = runner
+    request = urllib.request.Request(
+        url.rstrip("/") + "/run", data=payload, method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        # Extra time, because the request may first wait for a free slot.
+        with opener.open(request, timeout=time_limit * 3 + 5) as response:
+            return response.read(MAX_OUTPUT + 1)
+    except OSError as e:
+        print("Runner request failed:", type(e).__name__, e, file=sys.stderr)
+        return failure("The formula runner is not available right now. Try again in a moment.")
+
+
+def decode_results(output, count):
+    header, _, rest = output.partition(b"\n")
+    items = json.loads(header)
+    if isinstance(items, dict):
+        return [ScriptError(items["failed"])] * count
     results = []
-    for item in json.loads(header):
+    for item in items:
         if "error" in item:
             results.append(ScriptError(item["error"], item["line"]))
         elif "number" in item:
@@ -380,10 +477,20 @@ def run_jobs(jobs, time_limit=TIME_LIMIT):
     return results
 
 
-def run_formula(code, data):
+def run_jobs(jobs, time_limit=TIME_LIMIT, runner=None):
+    """Run [(code, {table name: DataFrame})]. Returns a float, TableResult or ScriptError per job.
+
+    runner: (address, token) of the runner container, or None for a local process.
+    """
+    payload = encode_jobs(jobs)
+    output = run_remote(payload, time_limit, runner) if runner else run_process(payload, time_limit)
+    return decode_results(output, len(jobs))
+
+
+def run_formula(code, data, runner=None):
     """Run one formula. Returns a float or TableResult, or raises ScriptError."""
     check_script(code)  # quick answer for obvious problems, without starting a process
-    result = run_jobs([(code, data)])[0]
+    result = run_jobs([(code, data)], runner=runner)[0]
     if isinstance(result, ScriptError):
         raise result
     return result

@@ -1,0 +1,7 @@
+# Only what the runner container needs. No database drivers.
+numpy
+pandas
+pyarrow
+RestrictedPython
+starlette
+uvicorn

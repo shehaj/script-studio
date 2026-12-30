@@ -1,0 +1,11 @@
+*
+!app.py
+!alembic.ini
+!requirements.txt
+!requirements-runner.txt
+!.streamlit/config.toml
+!kpi_studio
+!migrations
+!monaco_editor
+monaco_editor/src
+**/__pycache__
